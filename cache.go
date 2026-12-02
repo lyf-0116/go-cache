@@ -49,25 +49,16 @@ type cache struct {
 // (DefaultExpiration), the cache's default expiration time is used. If it is -1
 // (NoExpiration), the item never expires.
 func (c *cache) Set(k string, x interface{}, d time.Duration) {
-	// "Inlining" of set
-	var e int64
-	if d == DefaultExpiration {
-		d = c.defaultExpiration
-	}
-	if d > 0 {
-		e = time.Now().Add(d).UnixNano()
-	}
 	c.mu.Lock()
-	c.items[k] = Item{
-		Object:     x,
-		Expiration: e,
-	}
-	// TODO: Calls to mu.Unlock are currently not deferred because defer
-	// adds ~200 ns (as of go1.)
+	old, evicted := c.set(k, x, d)
+	onEvicted := c.onEvicted
 	c.mu.Unlock()
+	if evicted && onEvicted != nil {
+		onEvicted(k, old)
+	}
 }
 
-func (c *cache) set(k string, x interface{}, d time.Duration) {
+func (c *cache) set(k string, x interface{}, d time.Duration) (interface{}, bool) {
 	var e int64
 	if d == DefaultExpiration {
 		d = c.defaultExpiration
@@ -75,10 +66,15 @@ func (c *cache) set(k string, x interface{}, d time.Duration) {
 	if d > 0 {
 		e = time.Now().Add(d).UnixNano()
 	}
+	old, found := c.items[k]
 	c.items[k] = Item{
 		Object:     x,
 		Expiration: e,
 	}
+	if found && old.Expired() {
+		return old.Object, true
+	}
+	return nil, false
 }
 
 // Add an item to the cache, replacing any existing item, using the default
@@ -96,8 +92,12 @@ func (c *cache) Add(k string, x interface{}, d time.Duration) error {
 		c.mu.Unlock()
 		return fmt.Errorf("Item %s already exists", k)
 	}
-	c.set(k, x, d)
+	old, evicted := c.set(k, x, d)
+	onEvicted := c.onEvicted
 	c.mu.Unlock()
+	if evicted && onEvicted != nil {
+		onEvicted(k, old)
+	}
 	return nil
 }
 
@@ -110,8 +110,12 @@ func (c *cache) Replace(k string, x interface{}, d time.Duration) error {
 		c.mu.Unlock()
 		return fmt.Errorf("Item %s doesn't exist", k)
 	}
-	c.set(k, x, d)
+	old, evicted := c.set(k, x, d)
+	onEvicted := c.onEvicted
 	c.mu.Unlock()
+	if evicted && onEvicted != nil {
+		onEvicted(k, old)
+	}
 	return nil
 }
 
@@ -905,21 +909,20 @@ func (c *cache) DecrementFloat64(k string, n float64) (float64, error) {
 func (c *cache) Delete(k string) {
 	c.mu.Lock()
 	v, evicted := c.delete(k)
+	onEvicted := c.onEvicted
 	c.mu.Unlock()
-	if evicted {
-		c.onEvicted(k, v)
+	if evicted && onEvicted != nil {
+		onEvicted(k, v)
 	}
 }
 
 func (c *cache) delete(k string) (interface{}, bool) {
-	if c.onEvicted != nil {
-		if v, found := c.items[k]; found {
-			delete(c.items, k)
-			return v.Object, true
-		}
+	v, found := c.items[k]
+	if !found {
+		return nil, false
 	}
 	delete(c.items, k)
-	return nil, false
+	return v.Object, true
 }
 
 type keyAndValue struct {
@@ -932,6 +935,7 @@ func (c *cache) DeleteExpired() {
 	var evictedItems []keyAndValue
 	now := time.Now().UnixNano()
 	c.mu.Lock()
+	onEvicted := c.onEvicted
 	for k, v := range c.items {
 		// "Inlining" of expired
 		if v.Expiration > 0 && now > v.Expiration {
@@ -942,14 +946,17 @@ func (c *cache) DeleteExpired() {
 		}
 	}
 	c.mu.Unlock()
-	for _, v := range evictedItems {
-		c.onEvicted(v.key, v.value)
+	if onEvicted != nil {
+		for _, v := range evictedItems {
+			onEvicted(v.key, v.value)
+		}
 	}
 }
 
 // Sets an (optional) function that is called with the key and value when an
-// item is evicted from the cache. (Including when it is deleted manually, but
-// not when it is overwritten.) Set to nil to disable.
+// item is evicted from the cache. This includes manual deletes, expiration,
+// expired items overwritten by Set or Add, and Flush. It is not called when a
+// valid item is overwritten. Set to nil to disable.
 func (c *cache) OnEvicted(f func(string, interface{})) {
 	c.mu.Lock()
 	c.onEvicted = f
@@ -1064,8 +1071,21 @@ func (c *cache) ItemCount() int {
 // Delete all items from the cache.
 func (c *cache) Flush() {
 	c.mu.Lock()
+	onEvicted := c.onEvicted
+	var evictedItems []keyAndValue
+	if onEvicted != nil {
+		evictedItems = make([]keyAndValue, 0, len(c.items))
+		for k, v := range c.items {
+			evictedItems = append(evictedItems, keyAndValue{k, v.Object})
+		}
+	}
 	c.items = map[string]Item{}
 	c.mu.Unlock()
+	if onEvicted != nil {
+		for _, v := range evictedItems {
+			onEvicted(v.key, v.value)
+		}
+	}
 }
 
 type janitor struct {

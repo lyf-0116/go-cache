@@ -1247,6 +1247,77 @@ func TestOnEvicted(t *testing.T) {
 	}
 }
 
+func TestEvictionCallbackFixDeleteWithoutListener(t *testing.T) {
+	tc := New(DefaultExpiration, 0)
+	tc.Set("foo", "bar", DefaultExpiration)
+	v, found := tc.delete("foo")
+	if !found {
+		t.Fatal("delete did not report the item as found")
+	}
+	if v.(string) != "bar" {
+		t.Error("delete returned the wrong value:", v)
+	}
+}
+
+func TestEvictionCallbackFixExpiredSet(t *testing.T) {
+	tc := New(DefaultExpiration, 0)
+	tc.items["foo"] = Item{Object: 3, Expiration: time.Now().Add(-time.Second).UnixNano()}
+	var evictedKey string
+	var evictedValue interface{}
+	tc.OnEvicted(func(k string, v interface{}) {
+		evictedKey = k
+		evictedValue = v
+	})
+	tc.Set("foo", 4, DefaultExpiration)
+	if evictedKey != "foo" || evictedValue.(int) != 3 {
+		t.Error("expired value was not reported as evicted:", evictedKey, evictedValue)
+	}
+}
+
+func TestEvictionCallbackFixExpiredAdd(t *testing.T) {
+	tc := New(DefaultExpiration, 0)
+	tc.items["foo"] = Item{Object: 3, Expiration: time.Now().Add(-time.Second).UnixNano()}
+	evicted := false
+	tc.OnEvicted(func(k string, v interface{}) {
+		evicted = k == "foo" && v.(int) == 3
+	})
+	if err := tc.Add("foo", 4, DefaultExpiration); err != nil {
+		t.Error("Add rejected an expired item:", err)
+	}
+	if !evicted {
+		t.Error("expired value was not reported as evicted")
+	}
+}
+
+func TestEvictionCallbackFixExpiredReplace(t *testing.T) {
+	tc := New(DefaultExpiration, 0)
+	tc.items["foo"] = Item{Object: 3, Expiration: time.Now().Add(-time.Second).UnixNano()}
+	evicted := false
+	tc.OnEvicted(func(k string, v interface{}) {
+		evicted = true
+	})
+	if err := tc.Replace("foo", 4, DefaultExpiration); err == nil {
+		t.Error("Replace succeeded for an expired item")
+	}
+	if evicted {
+		t.Error("Replace reported an eviction without replacing the item")
+	}
+}
+
+func TestEvictionCallbackFixFlush(t *testing.T) {
+	tc := New(DefaultExpiration, 0)
+	tc.Set("foo", "bar", DefaultExpiration)
+	tc.Set("baz", "qux", DefaultExpiration)
+	evicted := map[string]interface{}{}
+	tc.OnEvicted(func(k string, v interface{}) {
+		evicted[k] = v
+	})
+	tc.Flush()
+	if len(evicted) != 2 || evicted["foo"].(string) != "bar" || evicted["baz"].(string) != "qux" {
+		t.Error("Flush did not report all evicted items:", evicted)
+	}
+}
+
 func TestCacheSerialization(t *testing.T) {
 	tc := New(DefaultExpiration, 0)
 	testFillAndSerialize(t, tc)
